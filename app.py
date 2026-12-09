@@ -7,6 +7,7 @@ Flow: instruction -> fetch past emails with recipient (context) -> Gemini drafts
 """
 
 import os
+import time
 import json
 import base64
 from email.mime.text import MIMEText
@@ -28,17 +29,45 @@ SCOPES = [
     "https://www.googleapis.com/auth/gmail.compose",
     "https://www.googleapis.com/auth/gmail.send",
 ]
-MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-MY_NAME = os.getenv("MY_NAME", "Your Name")
+MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
+MY_NAME = os.getenv("MY_NAME", "Nikita Chavan")
+
+SIGNATURE = """Best Regards,
+Nikita Chavan
+GenAI Engineer | Generative AI | Python | LLMs | Prompt Engineering
+📧 Email: chavannikita301@gmail.com
+🔗 LinkedIn: linkedin.com/in/nikita-chavan-20b3b2211"""
+
+PROFILE = """Nikita Chavan, B.Tech Computer Science graduate (2024), currently pursuing an
+Advanced Certification in GenAI & Multi-Agent Systems.
+Looking for GenAI/AI Engineering internship or entry-level job opportunities.
+Interests: LLMs, RAG, prompt engineering, embeddings, vector databases, multi-agent systems.
+Technical skills: Python, LangChain, LangGraph, CrewAI/AutoGen, FastAPI, Hugging Face,
+FAISS/Pinecone, OpenAI & Gemini APIs."""
+
+JOB_TEMPLATE = """Hi,
+
+I'm Nikita Chavan, a B.Tech Computer Science graduate (2024) currently pursuing an Advanced Certification in GenAI & Multi-Agent Systems.
+
+I'm actively looking for GenAI/AI Engineering internship or entry-level job opportunities where I can apply my skills in LLMs, RAG, prompt engineering, embeddings, vector databases, and multi-agent systems.
+
+My technical skills include Python, LangChain, LangGraph, CrewAI/AutoGen, FastAPI, Hugging Face, FAISS/Pinecone, OpenAI & Gemini APIs.
+
+Thank you for your time. I'd be happy to share my resume and project details."""
 
 SYSTEM_PROMPT = f"""You draft emails on behalf of {MY_NAME}.
 Rules:
 - Write concise, clear, polite emails in the requested tone.
+- You may use facts from the PROFILE below. Do not invent any other facts, dates, numbers or commitments.
 - Use the PAST EMAILS (if provided) only to match tone and recall details.
-- NEVER invent dates, numbers, commitments or facts not given in the instruction or context.
 - If something essential is missing, put a short placeholder like [confirm time].
-- Sign off with the name: {MY_NAME}.
+- Do NOT say a resume or file is attached (this app cannot attach files). Offer to share it instead.
+- Do NOT write a sign-off or signature (no "Best regards", no name at the end). It is added automatically.
 - Return ONLY JSON with keys: "subject" (string), "body" (string).
+
+PROFILE:
+{PROFILE}
 """
 
 
@@ -111,22 +140,46 @@ def send_email(service, to, subject, body) -> str:
 
 
 # ---------------------------------------------------------------- llm
-def generate_draft(instruction: str, tone: str, context: str) -> dict:
+def generate_draft(instruction: str, tone: str, context: str, email_type: str) -> dict:
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    if email_type == "Job application / introduction":
+        style = (
+            "EMAIL TYPE: job application / introduction.\n"
+            "Follow the structure and wording style of this example closely "
+            "(short greeting, who I am, what I am looking for, my skills, polite close). "
+            "Adapt it to the instruction (role, company, recipient name) when given:\n\n"
+            f"{JOB_TEMPLATE}\n"
+        )
+    else:
+        style = "EMAIL TYPE: general email.\n"
     prompt = (
-        f"TONE: {tone}\n\nINSTRUCTION: {instruction}\n\n"
+        f"{style}\nTONE: {tone}\n\nINSTRUCTION: {instruction}\n\n"
         f"PAST EMAILS WITH RECIPIENT:\n{context or '(none)'}"
     )
-    resp = client.models.generate_content(
-        model=MODEL,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
-            response_mime_type="application/json",
-            temperature=0.4,
-        ),
+    config = types.GenerateContentConfig(
+        system_instruction=SYSTEM_PROMPT,
+        response_mime_type="application/json",
+        temperature=0.4,
     )
-    return json.loads(resp.text)
+    temporary = ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "500", "INTERNAL")
+    last_error = None
+    # Try the main model 3 times, then the fallback model 2 times
+    for model_name, attempts in ((MODEL, 3), (FALLBACK_MODEL, 2)):
+        for attempt in range(attempts):
+            try:
+                resp = client.models.generate_content(
+                    model=model_name, contents=prompt, config=config
+                )
+                return json.loads(resp.text)
+            except Exception as e:
+                last_error = e
+                if not any(code in str(e) for code in temporary):
+                    raise  # real error (bad key, bad model name...) - do not retry
+                time.sleep(2 * (attempt + 1))  # wait 2s, 4s, 6s
+    raise RuntimeError(
+        "Gemini is busy right now. Please try again in a minute. "
+        f"Last error: {last_error}"
+    )
 
 
 # ---------------------------------------------------------------- ui
@@ -141,6 +194,9 @@ with st.form("instruction_form"):
         "What should the email say?",
         placeholder="Tell Rahul I can meet on Thursday afternoon and ask for the agenda.",
     )
+    email_type = st.selectbox(
+        "Email type", ["Job application / introduction", "General email"]
+    )
     tone = st.selectbox("Tone", ["Professional", "Friendly", "Formal", "Firm but polite"])
     use_context = st.checkbox("Use past emails with this person for context", value=True)
     submitted = st.form_submit_button("Generate draft")
@@ -152,32 +208,36 @@ if submitted:
         with st.spinner("Reading past emails and drafting..."):
             try:
                 context = fetch_past_emails(service, to) if use_context else ""
-                draft = generate_draft(instruction, tone, context)
-                st.session_state["to"] = to
-                st.session_state["subject"] = draft.get("subject", "")
-                st.session_state["body"] = draft.get("body", "")
+                draft = generate_draft(instruction, tone, context, email_type)
+                # Writing to the widget keys makes a new draft replace the old one
+                st.session_state["to_edit"] = to
+                st.session_state["subj_edit"] = draft.get("subject", "")
+                st.session_state["body_edit"] = draft.get("body", "").rstrip() + "\n\n" + SIGNATURE
+                st.session_state["draft_ready"] = True
             except Exception as e:
                 st.error(f"Could not generate draft: {e}")
 
-if "body" in st.session_state:
+if st.session_state.get("draft_ready"):
     st.subheader("Review and edit")
-    st.session_state["to"] = st.text_input("To", value=st.session_state["to"], key="to_edit")
-    st.session_state["subject"] = st.text_input("Subject", value=st.session_state["subject"], key="subj_edit")
-    st.session_state["body"] = st.text_area("Body", value=st.session_state["body"], height=300, key="body_edit")
+    to_final = st.text_input("To", key="to_edit")
+    subject_final = st.text_input("Subject", key="subj_edit")
+    body_final = st.text_area("Body", height=300, key="body_edit")
 
     col1, col2 = st.columns(2)
     with col1:
         if st.button("💾 Save as Gmail draft"):
-            draft_id = create_draft(
-                service, st.session_state["to"], st.session_state["subject"], st.session_state["body"]
-            )
-            st.success(f"Draft saved (id: {draft_id}).")
+            try:
+                draft_id = create_draft(service, to_final, subject_final, body_final)
+                st.success(f"Draft saved (id: {draft_id}).")
+            except Exception as e:
+                st.error(f"Could not save draft: {e}")
     with col2:
         confirm = st.checkbox("I have reviewed this email and want to send it")
         if st.button("🚀 Send", disabled=not confirm):
-            msg_id = send_email(
-                service, st.session_state["to"], st.session_state["subject"], st.session_state["body"]
-            )
-            st.success(f"Email sent (id: {msg_id}).")
-            for k in ("to", "subject", "body"):
-                st.session_state.pop(k, None)
+            try:
+                msg_id = send_email(service, to_final, subject_final, body_final)
+                st.success(f"Email sent (id: {msg_id}).")
+                for k in ("to_edit", "subj_edit", "body_edit", "draft_ready"):
+                    st.session_state.pop(k, None)
+            except Exception as e:
+                st.error(f"Could not send email: {e}")
